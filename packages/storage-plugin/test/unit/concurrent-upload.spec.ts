@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
+import {createWriteStream, type WriteStream} from 'node:fs';
 import {PassThrough, Readable} from 'node:stream';
 import {describe, it} from 'node:test';
 
@@ -106,6 +107,60 @@ describe('concurrent storage uploads', function () {
       await Promise.all([first, second]);
       assert.equal(await fs.hash(`${root}/app.apk`), sha1);
     } finally {
+      await fs.rimraf(root);
+    }
+  });
+
+  it('fails a stream upload whose source closes before it ends', {timeout: 4000}, async function () {
+    const root = await tempDir.openDir();
+    const storage = new Storage(root, true, true, logger.getLogger());
+    const content = Buffer.from('a complete upload');
+    const sha1 = createHash('sha1').update(content).digest('hex');
+    const interrupted = new PassThrough();
+    try {
+      const pending = storage.add({name: 'app.apk', sha1}, interrupted);
+      // the upload is cancelled after a part of the content has been written
+      interrupted.write(content.subarray(0, 5));
+      interrupted.destroy();
+      await assert.rejects(pending, (err: NodeJS.ErrnoException) => err.code === 'ERR_STREAM_PREMATURE_CLOSE');
+      assert.deepEqual(await fs.readdir(root), []);
+
+      // the interrupted upload must neither keep the lock nor block the name with a partial file
+      await storage.add({name: 'app.apk', sha1}, Readable.from([content]));
+      assert.deepEqual(
+        (await storage.list()).map(({name}) => name),
+        ['app.apk'],
+      );
+      assert.equal(await fs.hash(`${root}/app.apk`), sha1);
+    } finally {
+      interrupted.destroy();
+      await fs.rimraf(root);
+    }
+  });
+
+  it('closes the partial file stream when an upload fails', async function (t) {
+    const destinations: WriteStream[] = [];
+    t.mock.method(fs, 'createWriteStream', (...args: Parameters<typeof fs.createWriteStream>) => {
+      const stream = createWriteStream(...args);
+      destinations.push(stream);
+      return stream;
+    });
+    const root = await tempDir.openDir();
+    const storage = new Storage(root, true, true, logger.getLogger());
+    const content = Buffer.from('a stream upload');
+    const sha1 = createHash('sha1').update(content).digest('hex');
+    const failing = new PassThrough();
+    try {
+      const pending = storage.add({name: 'lib.so', sha1}, failing);
+      failing.write(content.subarray(0, 5));
+      failing.destroy(new Error('read error'));
+      await assert.rejects(pending, /read error/);
+      // the descriptor must be released before the partial file is deleted
+      assert.equal(destinations.length, 1);
+      assert.equal(destinations[0].closed, true);
+      assert.deepEqual(await fs.readdir(root), []);
+    } finally {
+      failing.destroy();
       await fs.rimraf(root);
     }
   });

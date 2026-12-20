@@ -1,7 +1,8 @@
 import {createHash} from 'node:crypto';
 import nativeFs, {type Dirent} from 'node:fs';
 import path from 'node:path';
-import type Stream from 'node:stream';
+import {type Readable, type Stream} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
 
 import {fs, net, timing, util} from '@appium/support';
 import type {AppiumLogger} from '@appium/types';
@@ -58,7 +59,7 @@ export class Storage {
     // toLowerCase is needed for case-insensitive server filesystems
     await ADDITION_LOCK.acquire(lockKey, async () => {
       if (isStream) {
-        await this._addFromStream(opts, source as Stream);
+        await this._addFromStream(opts, source as Readable);
       } else {
         await this._addFromWebSocket(opts, source as WebSocket);
       }
@@ -141,18 +142,15 @@ export class Storage {
     return path.join(item.parentPath, item.name);
   }
 
-  private async _addFromStream(opts: ItemOptions, source: Stream): Promise<void> {
+  private async _addFromStream(opts: ItemOptions, source: Readable): Promise<void> {
     const {name} = opts;
     const fullPath = path.join(this._root, toTempName(name));
     const timer = new timing.Timer().start();
     const destination = fs.createWriteStream(fullPath);
-    source.pipe(destination);
     try {
-      await new Promise((resolve, reject) => {
-        destination.once('finish', () => resolve(true));
-        source.once('error', reject);
-        destination.once('error', reject);
-      });
+      // Unlike pipe(), pipeline() also rejects when the source is closed before it ends.
+      // It closes both streams before it rejects, so the partial file can be removed safely.
+      await pipeline(source, destination);
       await this._finalizeItem(opts, timer, fullPath, await fs.hash(fullPath));
     } catch (e) {
       await fs.rimraf(fullPath);
