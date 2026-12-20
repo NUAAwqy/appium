@@ -118,6 +118,22 @@ describe('middleware', function () {
       assert.equal(run('POST').next.calledOnce, true);
       assert.equal(run('GET', 'https://evil.example').next.calledOnce, true);
     });
+
+    it('should escape control characters and cap the length of the logged Origin', function () {
+      const warn = sinon.stub(log, 'warn');
+      try {
+        const {res, next} = run('POST', `https://evil\u0085.example/${'a'.repeat(500)}`);
+        assert.equal(res.status.calledWith(403), true);
+        assert.equal(next.called, false);
+        assert.equal(warn.callCount, 1);
+        const message = String(warn.firstCall.args[0]);
+        assert.ok(!message.includes('\u0085'), 'raw U+0085 must not reach the log');
+        assert.ok(message.includes('\\u0085'), 'U+0085 should be escaped');
+        assert.ok(message.length < 400, 'logged Origin should be capped');
+      } finally {
+        warn.restore();
+      }
+    });
   });
 
   describe('match', function () {
